@@ -2279,7 +2279,7 @@ int pop3_auth_oauthbearer(pop3_session_t *session,
     }
     if (session->buffer[0] == '+' && session->buffer[1] == ' ')
     {
-        if ((e = pop3_send_cmd(session, errstr, "")) != POP3_EOK)
+        if ((e = pop3_send_cmd(session, errstr, "%s", "")) != POP3_EOK)
         {
             return e;
         }
@@ -2361,7 +2361,7 @@ int pop3_auth_xoauth2(pop3_session_t *session,
     }
     if (session->buffer[0] == '+' && session->buffer[1] == ' ')
     {
-        if ((e = pop3_send_cmd(session, errstr, "")) != POP3_EOK)
+        if ((e = pop3_send_cmd(session, errstr, "%s", "")) != POP3_EOK)
         {
             return e;
         }
@@ -3112,7 +3112,7 @@ int pop3_auth(pop3_session_t *session,
      * response before we get OK. */
     if (strcmp(auth_mech, "DIGEST-MD5") == 0)
     {
-        if ((e = pop3_send_cmd(session, errstr, "")) != POP3_EOK)
+        if ((e = pop3_send_cmd(session, errstr, "%s", "")) != POP3_EOK)
         {
             return e;
         }
