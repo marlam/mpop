@@ -405,7 +405,7 @@ int delivery_method_maildir_close(delivery_method_t *dm, char **errstr)
         return DELIVERY_EIO;
     }
     newfilename = xstrdup(maildir_data->filename);
-    strncpy(newfilename, "new", 3);
+    memcpy(newfilename, "new", 3);
     if (link(maildir_data->filename, newfilename) != 0)
     {
         *errstr = xasprintf(_("%s: cannot link %s to %s: %s"),
