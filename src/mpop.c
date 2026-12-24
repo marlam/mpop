@@ -1106,13 +1106,42 @@ int mpop_retrmail(const char *canonical_hostname, const char *local_user,
      * update the UIDL state and save it. */
     if (late_error == POP3_EOK)
     {
-        if ((e = pop3_dele(session, &mpop_retrmail_abort, errmsg, errstr))
-                != POP3_EOK)
+        long dele_count = 0;
+        long long dele_size = 0;
+        for (i = 0; i < session->total_number; i++)
         {
-            (void)uidls_write(acc->uidls_file, uidls_fileptr, uidl_list, NULL);
-            list_xfree(uidl_list, uidl_free);
-            mpop_endsession(session, 0);
-            return uidls_exitcode(e);
+            if (session->msg_action[i] == POP3_MSG_ACTION_DELETE)
+            {
+                dele_count++;
+                dele_size += session->msg_size[i];
+            }
+        }
+        if (dele_count > 0)
+        {
+            printf(_("deleting: "));
+            if (dele_count == 1)
+            {
+                printf(_("1 message"));
+            }
+            else
+            {
+                printf(_("%ld messages"), dele_count);
+            }
+            if (dele_size > 0)
+            {
+                sizestr = mpop_hr_size(dele_size);
+                printf(_(" in %s"), sizestr);
+                free(sizestr);
+            }
+            printf("\n");
+            if ((e = pop3_dele(session, &mpop_retrmail_abort, errmsg, errstr))
+                    != POP3_EOK)
+            {
+                (void)uidls_write(acc->uidls_file, uidls_fileptr, uidl_list, NULL);
+                list_xfree(uidl_list, uidl_free);
+                mpop_endsession(session, 0);
+                return uidls_exitcode(e);
+            }
         }
         if ((e = pop3_quit(session, errmsg, errstr)) != POP3_EOK)
         {
