@@ -970,6 +970,7 @@ int main(int argc, char* argv[])
             pid_t pid = fork();
             if (pid == 0) {
                 /* Child process */
+                close(listen_fd);
                 int impose_auth_delay = 0;
                 if (auth_failure_occurred) {
                     struct timespec tp;
