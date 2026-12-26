@@ -3,7 +3,8 @@
  *
  * This file is part of mpop, a POP3 client.
  *
- * Copyright (C) 2021  Martin Lambers <marlam@marlam.de>
+ * Copyright (C) 2021, 2022, 2023, 2024, 2025, 2026
+ * Martin Lambers <marlam@marlam.de>
  *
  *   This program is free software; you can redistribute it and/or modify
  *   it under the terms of the GNU General Public License as published by
@@ -24,6 +25,9 @@
 # include "config.h"
 #endif
 
+#include <stdatomic.h>
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2);
+_Static_assert(ATOMIC_LLONG_LOCK_FREE == 2);
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -655,9 +659,8 @@ int mpopd_session(log_t* log, FILE* in, FILE* out,
  * authentication requests after an authentication failure occured, to make
  * brute force attacks infeasible */
 
-volatile sig_atomic_t active_sessions_count;
-volatile sig_atomic_t auth_failure_occurred;
-volatile time_t last_auth_failure_time;
+volatile atomic_int active_sessions_count;
+volatile atomic_llong last_auth_failure_time;
 
 void sigchld_action(int signum, siginfo_t* si, void* ucontext)
 {
@@ -673,10 +676,9 @@ void sigchld_action(int signum, siginfo_t* si, void* ucontext)
         if (child_exit_status >= 2) {
             struct timespec tp;
             clock_gettime(CLOCK_MONOTONIC, &tp);
-            last_auth_failure_time = tp.tv_sec;
-            auth_failure_occurred = 1;
+            atomic_store_explicit(&last_auth_failure_time, tp.tv_sec, memory_order_relaxed);
         }
-        active_sessions_count--;
+        atomic_fetch_sub_explicit(&active_sessions_count, 1, memory_order_relaxed);
     }
     errno = saved_errno;
 }
@@ -939,7 +941,7 @@ int main(int argc, char* argv[])
         /* Set SIGCHLD signal handler to manage maximum number of active sessions and impose
          * authentication delays in case of authentication failures (to make brute force attacks unfeasible) */
         active_sessions_count = 0;
-        auth_failure_occurred = 0;
+        last_auth_failure_time = 0;
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
         sa.sa_flags = SA_NOCLDSTOP | SA_SIGINFO | SA_RESTART; /* SA_RESTART: restart accept() after SIGCHLD */
@@ -948,7 +950,7 @@ int main(int argc, char* argv[])
 
         /* Accept connection */
         for (;;) {
-            while (active_sessions_count >= MAX_ACTIVE_SESSIONS) {
+            while (atomic_load_explicit(&active_sessions_count, memory_order_relaxed) >= MAX_ACTIVE_SESSIONS) {
                 sleep(1);
             }
             socklen_t client_len = ipv6 ? sizeof(sa6) : sizeof(sa4);
@@ -967,15 +969,17 @@ int main(int argc, char* argv[])
                 inet_ntop(AF_INET, &sa4.sin_addr, client_ip_str, sizeof(client_ip_str));
                 client_port = ntohs(sa4.sin_port);
             }
+            atomic_fetch_add_explicit(&active_sessions_count, 1, memory_order_relaxed);
             pid_t pid = fork();
             if (pid == 0) {
                 /* Child process */
                 close(listen_fd);
                 int impose_auth_delay = 0;
-                if (auth_failure_occurred) {
+                if (atomic_load_explicit(&last_auth_failure_time, memory_order_relaxed) > 0) {
                     struct timespec tp;
                     clock_gettime(CLOCK_MONOTONIC, &tp);
-                    int seconds_since_last_auth_failure = tp.tv_sec - last_auth_failure_time;
+                    time_t seconds_since_last_auth_failure =
+                        tp.tv_sec - atomic_load_explicit(&last_auth_failure_time, memory_order_relaxed);
                     if (seconds_since_last_auth_failure <= AUTH_DELAY_EXPIRATION_SECONDS)
                         impose_auth_delay = 1;
                 }
@@ -984,7 +988,8 @@ int main(int argc, char* argv[])
                 log_open(log_to_syslog, log_file, &log);
                 log_msg(&log, log_info, "connection from %s port %d, active sessions %d (max %d), auth_delay=%s",
                         client_ip_str, client_port,
-                        active_sessions_count + 1, MAX_ACTIVE_SESSIONS, impose_auth_delay ? "yes" : "no");
+                        atomic_load_explicit(&active_sessions_count, memory_order_relaxed),
+                        MAX_ACTIVE_SESSIONS, impose_auth_delay ? "yes" : "no");
                 FILE* conn = fdopen(conn_fd, "rb+");
                 int ret = mpopd_session(&log, conn, conn, users, user_count, impose_auth_delay);
                 fclose(conn);
@@ -994,9 +999,8 @@ int main(int argc, char* argv[])
             } else {
                 /* Parent process */
                 close(conn_fd);
-                if (pid > 0) {
-                    active_sessions_count++;
-                } else {
+                if (pid < 0) {
+                    atomic_fetch_sub_explicit(&active_sessions_count, 1, memory_order_relaxed);
                     fprintf(stderr, "%s: fork failed: %s\n", argv[0], strerror(errno));
                     ret = exit_not_running;
                     break;
