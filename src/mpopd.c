@@ -664,6 +664,7 @@ void sigchld_action(int signum, siginfo_t* si, void* ucontext)
     (void)signum;   /* unused */
     (void)si;       /* unused */
     (void)ucontext; /* unused */
+    int saved_errno = errno;
     int wstatus;
     while (waitpid(-1, &wstatus, WNOHANG) > 0) {
         int child_exit_status = -1;
@@ -677,6 +678,7 @@ void sigchld_action(int signum, siginfo_t* si, void* ucontext)
         }
         active_sessions_count--;
     }
+    errno = saved_errno;
 }
 
 /* Parse the command line */
