@@ -917,7 +917,7 @@ int pop3_tls_init(pop3_session_t *session,
         int no_certcheck,
         char **errstr)
 {
-    return mtls_init(&session->mtls, tls_key_file, tls_cert_file, pin,
+    return mtls_init_client(&session->mtls, tls_key_file, tls_cert_file, pin,
             tls_trust_file, tls_crl_file,
             tls_sha256_fingerprint, tls_sha1_fingerprint, tls_md5_fingerprint,
             min_dh_prime_bits, priorities, hostname, no_certcheck, errstr);
@@ -971,7 +971,7 @@ int pop3_tls_stls(pop3_session_t *session, char **errmsg, char **errstr)
 int pop3_tls(pop3_session_t *session,
         mtls_cert_info_t *tci, char **tls_parameter_description, char **errstr)
 {
-    return mtls_start(&session->mtls, session->fd, tci,
+    return mtls_start(&session->mtls, session->fd, session->fd, tci,
             tls_parameter_description, errstr);
 }
 #endif /* HAVE_TLS */
