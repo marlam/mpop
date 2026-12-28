@@ -926,18 +926,18 @@ int parse_command_line(int argc, char* argv[],
         int* print_version, int* print_help,
         int* inetd,
         const char** interface, int* port,
+        int* log_to_syslog, const char** log_file,
+        user_t** users, size_t* user_count,
         const char** tls_cert_file, const char** tls_key_file,
         const char** tls_priorities,
-        int* tls_starttls,
-        int* log_to_syslog, const char** log_file,
-        user_t** users, size_t* user_count)
+        int* tls_starttls)
 {
     enum {
         mpopd_option_version,
         mpopd_option_help,
         mpopd_option_inetd,
-        mpopd_option_port,
         mpopd_option_interface,
+        mpopd_option_port,
         mpopd_option_log,
         mpopd_option_auth,
         mpopd_option_maildir,
@@ -951,8 +951,8 @@ int parse_command_line(int argc, char* argv[],
         { "version", no_argument, 0, mpopd_option_version },
         { "help", no_argument, 0, mpopd_option_help },
         { "inetd", no_argument, 0, mpopd_option_inetd },
-        { "port", required_argument, 0, mpopd_option_port },
         { "interface", required_argument, 0, mpopd_option_interface },
+        { "port", required_argument, 0, mpopd_option_port },
         { "log", required_argument, 0, mpopd_option_log },
         { "auth", required_argument, 0, mpopd_option_auth },
         { "maildir", required_argument, 0, mpopd_option_maildir },
@@ -983,11 +983,11 @@ int parse_command_line(int argc, char* argv[],
         case mpopd_option_inetd:
             *inetd = 1;
             break;
-        case mpopd_option_port:
-            *port = atoi(optarg);
-            break;
         case mpopd_option_interface:
             *interface = optarg;
+            break;
+        case mpopd_option_port:
+            *port = atoi(optarg);
             break;
         case mpopd_option_log:
             if (strcmp(optarg, "none") == 0) {
@@ -1000,14 +1000,6 @@ int parse_command_line(int argc, char* argv[],
                 *log_to_syslog = 0;
                 *log_file = optarg;
             }
-            break;
-        case mpopd_option_maildir:
-            if (*user_count == 0) {
-                fprintf(stderr, "%s: option '--%s' requires preceding option '--auth'\n",
-                        argv[0], options[option_index].name);
-                return 1;
-            }
-            (*users)[*user_count - 1].maildir = xstrdup(optarg);
             break;
         case mpopd_option_auth:
             {
@@ -1039,6 +1031,14 @@ int parse_command_line(int argc, char* argv[],
                 (*users)[*user_count - 1].password = tmp_password;
                 (*users)[*user_count - 1].maildir = NULL;
             }
+            break;
+        case mpopd_option_maildir:
+            if (*user_count == 0) {
+                fprintf(stderr, "%s: option '--%s' requires preceding option '--auth'\n",
+                        argv[0], options[option_index].name);
+                return 1;
+            }
+            (*users)[*user_count - 1].maildir = xstrdup(optarg);
             break;
         case mpopd_option_tls_cert_file:
             *tls_cert_file = optarg;
@@ -1076,14 +1076,14 @@ int main(int argc, char* argv[])
     int inetd = 0;
     const char* interface = DEFAULT_INTERFACE;
     int port = DEFAULT_PORT;
-    const char* tls_cert_file = NULL;
-    const char* tls_key_file = NULL;
-    const char* tls_priorities = NULL;
-    int tls_starttls = 0;
     int log_to_syslog = 0;
     const char* log_file = NULL;
     user_t* users = NULL;
     size_t user_count = 0;
+    const char* tls_cert_file = NULL;
+    const char* tls_key_file = NULL;
+    const char* tls_priorities = NULL;
+    int tls_starttls = 0;
     int ret = exit_ok;
 
     /* Command line */
@@ -1091,11 +1091,11 @@ int main(int argc, char* argv[])
                 &print_version, &print_help,
                 &inetd,
                 &interface, &port,
+                &log_to_syslog, &log_file,
+                &users, &user_count,
                 &tls_cert_file, &tls_key_file,
                 &tls_priorities,
-                &tls_starttls,
-                &log_to_syslog, &log_file,
-                &users, &user_count) != 0) {
+                &tls_starttls) != 0) {
         ret = exit_not_running;
     } else if (print_version) {
         printf("mpopd version %s\n", VERSION);
