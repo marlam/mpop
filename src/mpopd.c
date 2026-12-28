@@ -450,14 +450,22 @@ int pop3_write_line(pop3_session_t* session, const char *format, ...)
 }
 
 /* Send CAPA response to client */
-int send_pop3_capa_response(pop3_session_t* session)
+int send_pop3_capa_response(pop3_session_t* session, int advertise_stls)
 {
-    const char* capa_response =
+    const char* capa_response_without_stls =
         "+OK\r\n"
         "PIPELINING\r\n"
-        "USER\r\n"
         "UIDL\r\n"
+        "USER\r\n"
         ".\r\n";
+    const char* capa_response_with_stls =
+        "+OK\r\n"
+        "PIPELINING\r\n"
+        "STLS\r\n"
+        "UIDL\r\n"
+        "USER\r\n"
+        ".\r\n";
+    const char* capa_response = (advertise_stls ? capa_response_with_stls : capa_response_without_stls);
     return pop3_write(session, capa_response, strlen(capa_response));
 }
 
@@ -581,6 +589,34 @@ int mpopd_session(pop3_session_t* session,
     int authorized = 0;
     auth_session_t auth_session;
 
+#if HAVE_TLS
+    if (tls_cert_file) {
+        char* errstr = NULL;
+        log_msg(&session->log, log_info, "initializing TLS");
+        if (mtls_init_server(&session->mtls, tls_cert_file, tls_key_file, tls_priorities, &errstr) != TLS_EOK) {
+            log_msg(&session->log, log_error, "TLS initialization failed: %s", errstr);
+            free(errstr);
+            return 1;
+        }
+        if (!tls_starttls) {
+            log_msg(&session->log, log_info, "starting TLS");
+            if (mtls_start(&session->mtls, session->fd_in, session->fd_out, NULL, &session->tls_description, &errstr) != TLS_EOK) {
+                log_msg(&session->log, log_error, "%s", errstr);
+                free(errstr);
+                return 1;
+            }
+            log_msg(&session->log, log_info, "TLS established: %s", session->tls_description);
+        }
+    }
+#else
+    (void)tls_cert_file;
+    (void)tls_key_file;
+    (void)tls_priorities;
+    (void)tls_starttls;
+#endif
+
+    int advertise_stls = tls_cert_file && tls_starttls;
+
     /* AUTHORIZATION state */
     log_msg(&session->log, log_info, "starting POP3 session");
     if (pop3_write_line(session, "+OK mpopd ready.") != 0)
@@ -596,9 +632,36 @@ int mpopd_session(pop3_session_t* session,
                 return 1;
             return 0;
         } else if (strcasecmp(session->buffer, "CAPA") == 0) {
-            if (send_pop3_capa_response(session) != 0)
+            if (send_pop3_capa_response(session, advertise_stls) != 0)
                 return 1;
             continue;
+        } else if (advertise_stls && strcasecmp(session->buffer, "STLS") == 0) {
+            advertise_stls = 0;
+            if (!readbuf_is_empty(&session->readbuf)) {
+                log_msg(&session->log, log_error, "client tried to inject commands after STLS; aborting session");
+                pop3_write_line(session, "-ERR pipelining not allowed");
+                return 1;
+            }
+#if HAVE_TLS
+            /* If any unsolicited data is still sitting in the socket, it will be
+             * interpreted as part of the handshake, which will then fail. */
+            if (pop3_write_line(session, "+OK") != 0)
+                return 1;
+            log_msg(&session->log, log_info, "starting TLS");
+            char* errstr = NULL;
+            if (mtls_start(&session->mtls, session->fd_in, session->fd_out, NULL, &session->tls_description, &errstr) != TLS_EOK) {
+                log_msg(&session->log, log_error, "%s", errstr);
+                free(errstr);
+                return 1;
+            }
+            log_msg(&session->log, log_info, "TLS established: %s", session->tls_description);
+            continue;
+#else
+            /* can never be reached, but just to make sure... */
+            log_msg(&session->log, log_error, "internal error: TLS support unavailable");
+            pop3_write_line(session, "-ERR internal error");
+            return 1;
+#endif
         } else if (strncasecmp(session->buffer, "USER ", 5) == 0) {
             strcpy(buf2, session->buffer + 5);
             log_msg(&session->log, log_info, "client started authorization");
@@ -672,7 +735,7 @@ int mpopd_session(pop3_session_t* session,
                 break;
             }
         } else if (strcasecmp(session->buffer, "CAPA") == 0) {
-            if (send_pop3_capa_response(session) != 0) {
+            if (send_pop3_capa_response(session, advertise_stls) != 0) {
                 error = 1;
                 break;
             }
