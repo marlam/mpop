@@ -1,4 +1,5 @@
 Version 1.4.24:
+- mpopd: Added TLS support.
 - Removed support for OpenSSL. Use GnuTLS or libtls/LibreTLS instead.
 
 Version 1.4.23:

@@ -1278,7 +1278,7 @@ own network sockets in inetd mode, where it handles a single POP3 session on
 standard input / output.
 
 To prevent abuse, mpopd will allow only a limited number of concurrent POP3
-sessions, and if an authentication failure occurrs, future authentication
+sessions, and if an authentication failure occurs, future authentication
 requests in any POP3 session will (for a limited duration) only be answered
 after a small delay.
 
@@ -1291,15 +1291,15 @@ maildir folder at the same time as mpopd.
 Mpopd handles the following options:
 @table @samp
 @item --version
-Print version information
+Print version information.
 @item --help
 Print help.
 @item --inetd
-Start single POP3 session on stdin/stdout
+Start single POP3 session on stdin/stdout.
 @item --interface=@var{ip}
-Listen on the given IPv6 or IPv4 address instead of 127.0.0.1
+Listen on the given IPv6 or IPv4 address instead of 127.0.0.1.
 @item --port=@var{number}
-Listen on the given port number instead of 1100
+Listen on the given port number instead of 1100.
 @item --log=@var{none}|@var{syslog}|@var{filename}
 Set logging: none (default), syslog, or logging to the given file.
 @item --auth=@var{user}[,@var{passwordeval}]
@@ -1309,6 +1309,14 @@ just like @ref{passwordeval} in msmtp) or, if none is given,
 from the key ring or, if that fails, from a prompt.
 @item --maildir=@var{dir}
 Use this maildir as the mailbox.
+@item --tls-cert=@var{FILE}
+TLS certificate in PEM format. Enables TLS.
+@item --tls-key=@var{FILE}
+TLS key in PEM format. Required for TLS.
+@item --tls-priorities=@var{STRING}
+TLS priority string (optional). @xref{tls_priorities}.
+@item --tls-starttls
+TLS in STARTTLS mode instead of immediate mode.
 @end table
 
 @node Example using mpopd to handle incoming mail for a POP3-based mail client
@@ -1345,16 +1353,33 @@ mpopd ... --auth=mpopd-user,'gpg -q -d ~/.mpopd-password.gpg'
 @end example
 @end enumerate
 
-The complete command then is (using the keyring):
+Example for a socket-activated systemd user service:
 @example
-mpopd --auth=mpopd-user --maildir=/path/to/your/maildir/folder
+# $HOME/.config/systemd/user/msmtpd.socket
+[Unit]
+Description=mpopd POP3 daemon socket
+
+[Socket]
+ListenStream=127.0.0.1:1100
+Accept=yes
+
+[Install]
+WantedBy=sockets.target
+@end example
+@example
+# $HOME/.config/systemd/user/mpopd@@.service
+[Unit]
+Description=mpopd POP3 daemon
+
+[Service]
+Type=simple
+StandardInput=socket
+ExecStart=%h/.local/bin/mpopd --inetd --log=syslog \
+        --auth=mpopd-user,'gpg -q -d ~/.mpopd-password.gpg' \
+	--maildir=%h/.maildir
 @end example
 
-The mail client software must then be configured to use @samp{localhost} at
-port @samp{1100} for incoming mail via POP3, and to use authentication with
-user @samp{mpopd-user} and the password you chose. The mail client will
-probably complain that the POP3 server does not support TLS, but in this
-special case that is ok since all communication between your mail client and
-mpopd will stay on the local machine.
+The mail client software must then be configured accordingly. Optionally
+add TLS with @samp{--tls-starttls}.
 
 @bye

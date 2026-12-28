@@ -1,12 +1,13 @@
 .\" -*-nroff-*-
 .\"
-.\" Copyright (C) 2021 Martin Lambers
+.\" Copyright (C) 2021, 2022, 2023, 2024, 2025, 2026
+.\" Martin Lambers
 .\"
 .\" Permission is granted to copy, distribute and/or modify this document
 .\" under the terms of the GNU Free Documentation License, Version 1.2 or
 .\" any later version published by the Free Software Foundation; with no
 .\" Invariant Sections, no Front-Cover Texts, and no Back-Cover Texts.
-.TH MPOPD 1 2021-09
+.TH MPOPD 1 2026-12
 .SH NAME
 mpopd \- A minimal POP3 server
 .SH SYNOPSIS
@@ -23,28 +24,36 @@ standard input / output.
 .br
 To prevent abuse, mpopd will allow only a limited number of concurrent POP3
 sessions, and an authentication failure
-occurrs, future authentication requests in any POP3 session will (for a limited
+occurs, future authentication requests in any POP3 session will (for a limited
 duration) only be answered after a small delay.
 .SH OPTIONS
 .IP "\-\-version"
-Print version information
+Print version information.
 .IP "\-\-help"
-Print help
+Print help.
 .IP "\-\-inetd"
-Start single POP3 session on stdin/stdout
-.IP "\-\-interface=\fIip\fP
-Listen on the given IPv6 or IPv4 address instead of 127.0.0.1
-.IP "\-\-port=\fInumber\fP
-Listen on the given port number instead of 25
-.IP "\-\-log=\fInone\fP|\fIsyslog\fP|\fIfilename\fP
+Start single POP3 session on stdin/stdout.
+.IP "\-\-interface=\fIip\fP"
+Listen on the given IPv6 or IPv4 address instead of 127.0.0.1.
+.IP "\-\-port=\fInumber\fP"
+Listen on the given port number instead of 1100.
+.IP "\-\-log=\fInone\fP|\fIsyslog\fP|\fIfilename\fP"
 Set logging: none (default), syslog, or logging to the given file.
-.IP "\-\-auth=\fIuser\fP[,\fIpasswordeval\fP]
+.IP "\-\-auth=\fIuser\fP[,\fIpasswordeval\fP]"
 Require authentication with this user name. The password will be
 retrieved from the given \fIpasswordeval\fP command (this works 
 just like passwordeval in mpop) or, if none is given,
 from the key ring or, if that fails, from a prompt.
-.IP "\-\-maildir=\fIdir\fP
+.IP "\-\-maildir=\fIdir\fP"
 Use this maildir as the mailbox.
+.IP "\-\-tls\-cert=\fIFILE\fP"
+TLS certificate in PEM format. Enables TLS.
+.IP "\-\-tls\-key=\fIFILE\fP"
+TLS key in PEM format. Required for TLS.
+.IP "\-\-tls\-priorities=\fISTRING\fP"
+TLS priority string (optional).
+.IP "\-\-tls\-starttls"
+TLS in STARTTLS mode instead of immediate mode.
 .SH EXAMPLES
 .br
 .B Using mpopd to handle incoming mail for a POP3-based mail client
@@ -73,13 +82,39 @@ In this case, use the mpopd option \fI\-\-auth=mpopd-user\fP.
 Store the password in an encrypted file and use the passwordeval
 mechanism. Example for gpg: \fImpopd ... \-\-auth=mpopd\-user,'gpg -q -d ~/.mpopd\-password.gpg'\fP
 .PP
-The complete command then is (using the keyring): \fImpopd \-\-auth=mpopd-user \-\-maildir=/path/to/your/maildir/folder\fP
+Example for a socket-activated systemd user service:
 .br
-The mail client software must then be configured to use \fIlocalhost\fP at
-port \fI1100\fP for incoming mail via POP3, and to use authentication with
-user \fImpopd-user\fP and the password you chose. The mail client will
-probably complain that the POP3 server does not support TLS, but in this
-special case that is ok since all communication between your mail client and
-mpopd will stay on the local machine.
+
+.br
+.EX
+# $HOME/.config/systemd/user/mpopd.socket
+[Unit]
+Description=mpopd POP3 daemon socket
+
+[Socket]
+ListenStream=127.0.0.1:1100
+Accept=yes
+
+[Install]
+WantedBy=sockets.target
+@end example
+@example
+
+# $HOME/.config/systemd/user/mpopd@.service
+[Unit]
+Description=mpopd POP3 daemon
+
+[Service]
+Type=simple
+StandardInput=socket
+ExecStart=%h/.local/bin/mpopd --inetd --log=syslog \\
+        --auth=mpopd-user,'gpg -q -d ~/.mpopd-password.gpg' \\
+        --maildir=%h/.maildir
+.EE
+.br
+
+.br
+The mail client software must then be configured accordingly. Optionally
+add TLS with \fI--tls-starttls\fP.
 .SH SEE ALSO
 .BR mpop(1)
