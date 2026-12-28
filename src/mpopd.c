@@ -454,6 +454,7 @@ int send_pop3_capa_response(pop3_session_t* session)
 {
     const char* capa_response =
         "+OK\r\n"
+        "PIPELINING\r\n"
         "USER\r\n"
         "UIDL\r\n"
         ".\r\n";
