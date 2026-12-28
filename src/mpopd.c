@@ -54,10 +54,15 @@ _Static_assert(ATOMIC_INT_LOCK_FREE == 2);
 extern char *optarg;
 extern int optind;
 
+#include "net.h"
 #include "password.h"
 #include "eval.h"
 #include "tools.h"
 #include "xalloc.h"
+
+#if HAVE_TLS
+# include "mtls.h"
+#endif
 
 
 /* Built-in defaults */
@@ -66,7 +71,7 @@ static const int DEFAULT_PORT = 1100;
 static const int MAX_ACTIVE_SESSIONS = 16;
 static const int AUTH_DELAY_SECONDS = 1;
 static const int AUTH_DELAY_EXPIRATION_SECONDS = 60;
-static const size_t POP3_BUFSIZE = 1024;
+#define POP3_BUFSIZE 1024
 
 /* Logging */
 
@@ -146,6 +151,7 @@ log_msg(log_t* log,
 }
 
 /* Representation of one mail */
+
 typedef struct {
     char* filename;
     char* uid;
@@ -180,21 +186,53 @@ int mail_compare_mtime(const void* m1, const void* m2)
     return cmp;
 }
 
-/* Representation of the session state */
+/* POP3 session */
+
+typedef struct {
+    log_t log;
+    int fd_in;
+    int fd_out;
+#ifdef HAVE_TLS
+    mtls_t mtls;
+#endif /* HAVE_TLS */
+    char* tls_description;
+    char buffer[POP3_BUFSIZE];
+    readbuf_t readbuf;
+} pop3_session_t;
+
+void pop3_session_init(pop3_session_t* session,
+        int log_to_syslog, const char* log_file,
+        int fd_in, int fd_out)
+{
+    log_open(log_to_syslog, log_file, &session->log);
+    session->fd_in = fd_in;
+    session->fd_out = fd_out;
+#ifdef HAVE_TLS
+    mtls_clear(&session->mtls);
+#endif
+    session->tls_description = NULL;
+    readbuf_init(&session->readbuf);
+}
+
+void pop3_session_close(pop3_session_t* session)
+{
+#ifdef HAVE_TLS
+    mtls_close(&session->mtls);
+#endif
+    free(session->tls_description);
+    log_close(&session->log);
+}
+
+/* Representation of an authorized session */
+
 typedef struct {
     FILE* lockf;
     unsigned long long mail_count;
     mail_t* mails;
-} session_t;
+} auth_session_t;
 
-void init_session(session_t* session)
-{
-    session->lockf = NULL;
-    session->mail_count = 0;
-    session->mails = NULL;
-}
+/* Advisory locks on the mailbox */
 
-/* Get an adivsory lock on the mailbox */
 FILE* get_lock(const char* lockfile)
 {
     FILE* lockf = fopen(lockfile, "w");
@@ -213,7 +251,6 @@ FILE* get_lock(const char* lockfile)
     return lockf;
 }
 
-/* Get the adivsory lock on the mailbox */
 void release_lock(FILE* lockf)
 {
     int lockfd = fileno(lockf);
@@ -227,9 +264,12 @@ void release_lock(FILE* lockf)
 }
 
 /* Initialize POP3 session by locking the mailbox and reading its current state */
-int initialize_authorized_session(session_t* session, const char* maildir)
+
+int initialize_authorized_session(auth_session_t* auth_session, const char* maildir)
 {
-    init_session(session);
+    auth_session->lockf = NULL;
+    auth_session->mail_count = 0;
+    auth_session->mails = NULL;
 
     /* Get exclusive adisory lock */
     const char* lockfilebasename = "mpopd.lock";
@@ -239,15 +279,15 @@ int initialize_authorized_session(session_t* session, const char* maildir)
     strcpy(lockfilename, maildir);
     strcat(lockfilename, "/");
     strcat(lockfilename, lockfilebasename);
-    session->lockf = get_lock(lockfilename);
+    auth_session->lockf = get_lock(lockfilename);
     free(lockfilename);
-    if (!session->lockf)
+    if (!auth_session->lockf)
         return 1;
 
     /* Read the maildir contents */
     char* maildirnew = malloc(strlen(maildir) + 4 + 1);
     if (!maildirnew) {
-        release_lock(session->lockf);
+        release_lock(auth_session->lockf);
         return 1;
     }
     strcpy(maildirnew, maildir);
@@ -267,8 +307,8 @@ int initialize_authorized_session(session_t* session, const char* maildir)
         struct stat statbuf;
         if (stat(mailfilename, &statbuf) == 0
                 && ((statbuf.st_mode & S_IFMT) == S_IFREG)) {
-            if (session->mail_count == SIZE_MAX / sizeof(mail_t)) {
-                /* ignore additional mails in this session to prevent overflow */
+            if (auth_session->mail_count == SIZE_MAX / sizeof(mail_t)) {
+                /* ignore additional mails in this auth_session to prevent overflow */
                 free(mailfilename);
                 break;
             }
@@ -283,73 +323,146 @@ int initialize_authorized_session(session_t* session, const char* maildir)
             mail.size = statbuf.st_size;
             mail.mtime.tv_sec = statbuf.st_mtim.tv_sec;
             mail.mtime.tv_nsec = statbuf.st_mtim.tv_nsec;
-            session->mail_count += 1;
+            auth_session->mail_count += 1;
             /* TODO: having one realloc() per mail is inefficient; write a smarter function
              * to increase the array size in larger steps */
-            mail_t* new_mail_array = realloc(session->mails, session->mail_count * sizeof(mail_t));
+            mail_t* new_mail_array = realloc(auth_session->mails, auth_session->mail_count * sizeof(mail_t));
             if (!new_mail_array) {
                 /* ignore additional mails because we have ENOMEM */
                 free(mailfilename);
                 break;
             }
-            session->mails = new_mail_array;
-            session->mails[session->mail_count - 1] = mail;
+            auth_session->mails = new_mail_array;
+            auth_session->mails[auth_session->mail_count - 1] = mail;
         } else {
             free(mailfilename);
         }
     }
     free(maildirnew);
     if (errno != 0) {
-        release_lock(session->lockf);
-        free(session->mails);
-        init_session(session);
+        release_lock(auth_session->lockf);
+        free(auth_session->mails);
         return 1;
     }
 
     /* Sort mails according to their time of last modification (mtime)
      * so that they are presented to the client in the order one would expect. */
-    qsort(session->mails, session->mail_count, sizeof(mail_t), mail_compare_mtime);
+    qsort(auth_session->mails, auth_session->mail_count, sizeof(mail_t), mail_compare_mtime);
 
     return 0;
 }
 
-void end_authorized_session(session_t* session)
+void end_authorized_session(auth_session_t* auth_session)
 {
-    release_lock(session->lockf);
-    free(session->mails);
-    init_session(session);
+    release_lock(auth_session->lockf);
+    free(auth_session->mails);
 }
 
+/* Read and write POP3 commands */
 
-/* Read POP3 command from client */
-int read_pop3_cmd(FILE* in, char* buf, int bufsize)
+int pop3_gets(pop3_session_t* session, size_t *len)
 {
-    if (!fgets(buf, bufsize, in))
+    char* errstr = NULL;
+    int e = 0;
+
+#ifdef HAVE_TLS
+    if (mtls_is_active(&session->mtls)) {
+        e = (mtls_gets(&session->mtls, &(session->readbuf),
+                    session->buffer, sizeof(session->buffer),
+                    len, &errstr) != TLS_EOK);
+    } else {
+#endif /* HAVE_TLS */
+        e = (net_gets(session->fd_in, &(session->readbuf),
+                    session->buffer, sizeof(session->buffer),
+                    len, &errstr) != NET_EOK);
+#ifdef HAVE_TLS
+    }
+#endif /* HAVE_TLS */
+    if (e) {
+        *len = 0;
+        log_msg(&session->log, log_error, "input error: %s", errstr);
+        free(errstr);
         return 1;
-    size_t len = strlen(buf);
-    if (len == 0)
-        return 1;
-    if (buf[len - 1] != '\n')
-        return 1;
-    buf[len - 1] = '\0';
-    if (len - 1 > 0 && buf[len - 2] == '\r')
-        buf[len - 2] = '\0';
+    }
     return 0;
+}
+
+int pop3_read_line(pop3_session_t* session)
+{
+    size_t l;
+    if (pop3_gets(session, &l) != 0) {
+        return 1;
+    }
+    if (l < 1 || session->buffer[l - 1] != '\n') {
+        log_msg(&session->log, log_error, "client sent invalid command (too short or too long)");
+        return 1;
+    }
+    session->buffer[l - 1] = '\0';
+    if (l >= 2 && session->buffer[l - 2] == '\r') {
+        session->buffer[l - 2] = '\0';
+    }
+    return 0;
+}
+
+int pop3_write(pop3_session_t* session, const char* string, size_t len)
+{
+    char* errstr = NULL;
+    int e = 0;
+#ifdef HAVE_TLS
+    if (mtls_is_active(&session->mtls)) {
+        e = (mtls_puts(&session->mtls, string, len, &errstr) != TLS_EOK);
+    } else {
+#endif /* HAVE_TLS */
+        e = (net_puts(session->fd_out, string, len, &errstr) != NET_EOK);
+#ifdef HAVE_TLS
+    }
+#endif /* HAVE_TLS */
+    if (e != 0) {
+        log_msg(&session->log, log_error, "output error: %s", errstr);
+        free(errstr);
+    }
+    return e;
+}
+
+#ifdef __GNUC__
+int pop3_write_line(pop3_session_t* session, const char *format, ...)
+    __attribute__ ((format (printf, 2, 3)));
+#endif
+
+int pop3_write_line(pop3_session_t* session, const char *format, ...)
+{
+    char line[POP3_BUFSIZE];
+    int count;
+    va_list args;
+
+    va_start(args, format);
+    count = vsnprintf(line, sizeof(line) - 2, format, args);
+    va_end(args);
+    if (count < 0 || count >= (int)sizeof(line) - 2) {
+        log_msg(&session->log, log_error, "cannot send POP3 line");
+        return 1;
+    }
+    line[count++] = '\r';
+    line[count++] = '\n';
+    line[count] = '\0';
+
+    return pop3_write(session, line, count);
 }
 
 /* Send CAPA response to client */
-void send_pop3_capa_response(FILE* out)
+int send_pop3_capa_response(pop3_session_t* session)
 {
-    fprintf(out,
-            "+OK\r\n"
-            "USER\r\n"
-            "UIDL\r\n"
-            ".\r\n");
+    const char* capa_response =
+        "+OK\r\n"
+        "USER\r\n"
+        "UIDL\r\n"
+        ".\r\n";
+    return pop3_write(session, capa_response, strlen(capa_response));
 }
 
 /* Send RETR response to client.
  * This is adapted from the msmtp smtp_send_mail(). */
-int send_pop3_retr_response(FILE* in, FILE* out)
+int send_pop3_retr_response(pop3_session_t* session, FILE* in)
 {
     char bigbuffer[POP3_BUFSIZE + 3]; /* buffer + leading dot + ending CRLF */
     char *buffer;
@@ -411,16 +524,13 @@ int send_pop3_retr_response(FILE* in, FILE* out)
         }
         if (!line_continues) {
             /* Append CRLF */
-            buffer[len] = '\r';
-            buffer[len + 1] = '\n';
-            buffer[len + 2] = '\0';
+            buffer[len++] = '\r';
+            buffer[len++] = '\n';
+            buffer[len] = '\0';
         }
-        if (fputs(send_buf, out) == EOF) {
+        if (pop3_write(session, send_buf, len) != 0) {
             return 1;
         }
-    }
-    if (fflush(out) != 0 || ferror(out)) {
-        return 1;
     }
 
     return 0;
@@ -458,50 +568,49 @@ typedef struct {
  * 1 if the session had errors and/or was aborted
  * 2 same as 1 and the session had authentication failures
  */
-int mpopd_session(log_t* log, FILE* in, FILE* out,
+int mpopd_session(pop3_session_t* session,
+        const char* tls_cert_file,
+        const char* tls_key_file,
+        const char* tls_priorities,
+        int tls_starttls,
         const user_t* users, size_t user_count,
         int impose_auth_delay)
 {
-    char buf[POP3_BUFSIZE];
     char buf2[POP3_BUFSIZE];
     int authorized = 0;
-    int authorization_failure_occurred = 0;
-    session_t session;
-    init_session(&session);
-
-    setlinebuf(out);
+    auth_session_t auth_session;
 
     /* AUTHORIZATION state */
-    log_msg(log, log_info, "starting POP3 session");
-    fprintf(out, "+OK mpopd ready.\r\n");
+    log_msg(&session->log, log_info, "starting POP3 session");
+    if (pop3_write_line(session, "+OK mpopd ready.") != 0)
+        return 1;
     while (!authorized) {
-        if (ferror(out)) {
-            log_msg(log, log_error, "output error, session aborted");
-            return authorization_failure_occurred ? 2 : 1;
+        if (pop3_read_line(session) != 0) {
+            log_msg(&session->log, log_error, "input error, session aborted");
+            return 1;
         }
-        if (read_pop3_cmd(in, buf, POP3_BUFSIZE) != 0) {
-            log_msg(log, log_error, "input error, session aborted");
-            return authorization_failure_occurred ? 2 : 1;
-        }
-        if (strcasecmp(buf, "QUIT") == 0) {
-            fprintf(out, "+OK\r\n");
-            log_msg(log, log_info, "client ended session");
-            return authorization_failure_occurred ? 2 : 0;
-        } else if (strcasecmp(buf, "CAPA") == 0) {
-            send_pop3_capa_response(out);
+        if (strcasecmp(session->buffer, "QUIT") == 0) {
+            log_msg(&session->log, log_info, "client ended session");
+            if (pop3_write_line(session, "+OK") != 0)
+                return 1;
+            return 0;
+        } else if (strcasecmp(session->buffer, "CAPA") == 0) {
+            if (send_pop3_capa_response(session) != 0)
+                return 1;
             continue;
-        } else if (strncasecmp(buf, "USER ", 5) == 0) {
-            strcpy(buf2, buf + 5);
-            log_msg(log, log_info, "client started authorization");
-            fprintf(out, "+OK\r\n");
-            if (read_pop3_cmd(in, buf, POP3_BUFSIZE) != 0) {
-                log_msg(log, log_error, "input error, session aborted");
-                return authorization_failure_occurred ? 2 : 1;
+        } else if (strncasecmp(session->buffer, "USER ", 5) == 0) {
+            strcpy(buf2, session->buffer + 5);
+            log_msg(&session->log, log_info, "client started authorization");
+            if (pop3_write_line(session, "+OK") != 0)
+                return 1;
+            if (pop3_read_line(session) != 0) {
+                log_msg(&session->log, log_error, "input error, session aborted");
+                return 1;
             }
-            if (strncasecmp(buf, "PASS ", 5) == 0) {
-                if (impose_auth_delay || authorization_failure_occurred)
+            if (strncasecmp(session->buffer, "PASS ", 5) == 0) {
+                if (impose_auth_delay)
                     sleep(AUTH_DELAY_SECONDS);
-                /* user parameter is in buf2 and password parameter in buf + 5 */
+                /* user parameter is in buf2 and password parameter in session->buffer + 5 */
                 /* first find the corresponding user in the table */
                 /* TODO: we could do binary search in a sorted array but it seems overkill */
                 size_t user_index;
@@ -509,149 +618,213 @@ int mpopd_session(log_t* log, FILE* in, FILE* out,
                     if (strcmp(buf2, users[user_index].user) == 0)
                         break;
                 /* next check if the password matches too */
-                if (user_index < user_count && strcmp(buf + 5, users[user_index].password) == 0) {
-                    /* then try to initialize the session */
-                    if (initialize_authorized_session(&session, users[user_index].maildir) == 0) {
+                if (user_index < user_count && strcmp(session->buffer + 5, users[user_index].password) == 0) {
+                    /* then try to initialize the auth_session */
+                    if (initialize_authorized_session(&auth_session, users[user_index].maildir) == 0) {
                         authorized = 1;
-                        fprintf(out, "+OK\r\n");
-                        log_msg(log, log_info, "user %s authorized and mailbox locked",
+                        log_msg(&session->log, log_info, "user %s authorized and mailbox locked",
                                 users[user_index].user);
+                        if (pop3_write_line(session, "+OK") != 0)
+                            return 1;
                     } else {
-                        fprintf(out, "-ERR cannot access mailbox\r\n");
-                        log_msg(log, log_info, "authorization for user %s failed: cannot lock mailbox",
+                        log_msg(&session->log, log_info, "authorization for user %s failed: cannot lock mailbox",
                                 users[user_index].user);
+                        pop3_write_line(session, "-ERR cannot access mailbox");
+                        return 1;
                     }
                 } else {
-                    authorization_failure_occurred = 1;
-                    log_msg(log, log_info, "authorization for user %s failed: invalid credentials",
+                    log_msg(&session->log, log_info, "authorization for user %s failed: invalid credentials",
                             sanitize_string(buf2));
-                    fprintf(out, "-ERR authorization failed\r\n");
+                    pop3_write_line(session, "-ERR authorization failed");
+                    return 2;
                 }
+            } else {
+                log_msg(&session->log, log_info, "authorization for user %s failed: USER not followed by PASS",
+                        sanitize_string(buf2));
+                pop3_write_line(session, "-ERR authorization failed");
+                return 2;
             }
         } else {
-            fprintf(out, "-ERR command not understood\r\n");
-            continue;
+            if (pop3_write_line(session, "-ERR command not understood") != 0)
+                return 1;
         }
     }
 
     /* TRANSACTION state */
-    log_msg(log, log_info, "starting transaction phase with %llu mails in mailbox", session.mail_count);
+    log_msg(&session->log, log_info, "starting transaction phase with %llu mails in mailbox", auth_session.mail_count);
     int error = 0;
     unsigned long long msgnum; /* message numbers start at 1! */
     for (;;) {
-        if (ferror(out)) {
-            log_msg(log, log_error, "output error, session aborted");
+        if (pop3_read_line(session) != 0) {
+            log_msg(&session->log, log_error, "input error, session aborted");
             error = 1;
             break;
         }
-        if (read_pop3_cmd(in, buf, POP3_BUFSIZE) != 0) {
-            log_msg(log, log_error, "input error, session aborted");
-            error = 1;
+        if (strcasecmp(session->buffer, "QUIT") == 0) {
+            log_msg(&session->log, log_info, "client ended transaction phase");
+            if (pop3_write_line(session, "+OK") != 0)
+                error = 1;
             break;
-        }
-        if (strcasecmp(buf, "QUIT") == 0) {
-            fprintf(out, "+OK\r\n");
-            log_msg(log, log_info, "client ended transaction phase");
-            break;
-        } else if (strcasecmp(buf, "NOOP") == 0) {
-            fprintf(out, "+OK\r\n");
-        } else if (strcasecmp(buf, "CAPA") == 0) {
-            send_pop3_capa_response(out);
-        } else if (strcasecmp(buf, "RSET") == 0) {
-            for (unsigned long long i = 0; i < session.mail_count; i++)
-                session.mails[i].marked_as_deleted = 0;
-            fprintf(out, "+OK\r\n");
-        } else if (strcasecmp(buf, "STAT") == 0) {
+        } else if (strcasecmp(session->buffer, "NOOP") == 0) {
+            if (pop3_write_line(session, "+OK") != 0) {
+                error = 1;
+                break;
+            }
+        } else if (strcasecmp(session->buffer, "CAPA") == 0) {
+            if (send_pop3_capa_response(session) != 0) {
+                error = 1;
+                break;
+            }
+        } else if (strcasecmp(session->buffer, "RSET") == 0) {
+            for (unsigned long long i = 0; i < auth_session.mail_count; i++)
+                auth_session.mails[i].marked_as_deleted = 0;
+            if (pop3_write_line(session, "+OK") != 0) {
+                error = 1;
+                break;
+            }
+        } else if (strcasecmp(session->buffer, "STAT") == 0) {
             unsigned long long undeleted_mail_count = 0;
             unsigned long long undeleted_total_size = 0;
-            for (unsigned long long i = 0; i < session.mail_count; i++) {
-                if (!(session.mails[i].marked_as_deleted)) {
+            for (unsigned long long i = 0; i < auth_session.mail_count; i++) {
+                if (!(auth_session.mails[i].marked_as_deleted)) {
                     undeleted_mail_count++;
-                    undeleted_total_size += session.mails[i].size;
+                    undeleted_total_size += auth_session.mails[i].size;
                 }
             }
-            fprintf(out, "+OK %llu %llu\r\n",
-                    undeleted_mail_count,
-                    undeleted_total_size);
-        } else if (strcasecmp(buf, "LIST") == 0) {
-            fprintf(out, "+OK\r\n");
-            for (unsigned long long i = 0; i < session.mail_count; i++) {
-                if (!(session.mails[i].marked_as_deleted)) {
-                    fprintf(out, "%llu %llu\r\n", i + 1, session.mails[i].size);
+            if (pop3_write_line(session, "+OK %llu %llu", undeleted_mail_count, undeleted_total_size) != 0) {
+                error = 1;
+                break;
+            }
+        } else if (strcasecmp(session->buffer, "LIST") == 0) {
+            if (pop3_write_line(session, "+OK") != 0) {
+                error = 1;
+                break;
+            }
+            for (unsigned long long i = 0; i < auth_session.mail_count; i++) {
+                if (!(auth_session.mails[i].marked_as_deleted)) {
+                    if (pop3_write_line(session, "%llu %llu", i + 1, auth_session.mails[i].size) != 0) {
+                        error = 1;
+                        break;
+                    }
                 }
             }
-            fprintf(out, ".\r\n");
-        } else if (strncasecmp(buf, "LIST ", 5) == 0 && get_message_number(buf + 5, &msgnum) == 0) {
-            if (msgnum <= session.mail_count && !(session.mails[msgnum - 1].marked_as_deleted)) {
-                fprintf(out, "+OK %llu %llu\r\n", msgnum, session.mails[msgnum - 1].size);
+            if (error)
+                break;
+            if (pop3_write_line(session, ".") != 0) {
+                error = 1;
+                break;
+            }
+        } else if (strncasecmp(session->buffer, "LIST ", 5) == 0 && get_message_number(session->buffer + 5, &msgnum) == 0) {
+            if (msgnum <= auth_session.mail_count && !(auth_session.mails[msgnum - 1].marked_as_deleted)) {
+                if (pop3_write_line(session, "+OK %llu %llu", msgnum, auth_session.mails[msgnum - 1].size) != 0) {
+                    error = 1;
+                    break;
+                }
             } else {
-                fprintf(out, "-ERR\r\n");
-            }
-        } else if (strcasecmp(buf, "UIDL") == 0) {
-            fprintf(out, "+OK\r\n");
-            for (unsigned long long i = 0; i < session.mail_count; i++) {
-                if (!(session.mails[i].marked_as_deleted)) {
-                    fprintf(out, "%llu %s\r\n", i + 1, session.mails[i].uid);
+                if (pop3_write_line(session, "-ERR") != 0) {
+                    error = 1;
+                    break;
                 }
             }
-            fprintf(out, ".\r\n");
-        } else if (strncasecmp(buf, "UIDL ", 5) == 0 && get_message_number(buf + 5, &msgnum) == 0) {
-            if (msgnum <= session.mail_count && !(session.mails[msgnum - 1].marked_as_deleted)) {
-                fprintf(out, "+OK %llu %s\r\n", msgnum, session.mails[msgnum - 1].uid);
-            } else {
-                fprintf(out, "-ERR\r\n");
+        } else if (strcasecmp(session->buffer, "UIDL") == 0) {
+            if (pop3_write_line(session, "+OK") != 0) {
+                error = 1;
+                break;
             }
-        } else if (strncasecmp(buf, "RETR ", 5) == 0 && get_message_number(buf + 5, &msgnum) == 0) {
-            if (msgnum <= session.mail_count && !(session.mails[msgnum - 1].marked_as_deleted)) {
-                FILE* mailf = fopen(session.mails[msgnum - 1].filename, "r");
+            for (unsigned long long i = 0; i < auth_session.mail_count; i++) {
+                if (!(auth_session.mails[i].marked_as_deleted)) {
+                    if (pop3_write_line(session, "%llu %s", i + 1, auth_session.mails[i].uid) != 0) {
+                        error = 1;
+                        break;
+                    }
+                }
+            }
+            if (error)
+                break;
+            if (pop3_write_line(session, ".") != 0) {
+                error = 1;
+                break;
+            }
+        } else if (strncasecmp(session->buffer, "UIDL ", 5) == 0 && get_message_number(session->buffer + 5, &msgnum) == 0) {
+            if (msgnum <= auth_session.mail_count && !(auth_session.mails[msgnum - 1].marked_as_deleted)) {
+                if (pop3_write_line(session, "+OK %llu %s", msgnum, auth_session.mails[msgnum - 1].uid) != 0) {
+                    error = 1;
+                    break;
+                }
+            } else {
+                if (pop3_write_line(session, "-ERR") != 0) {
+                    error = 1;
+                    break;
+                }
+            }
+        } else if (strncasecmp(session->buffer, "RETR ", 5) == 0 && get_message_number(session->buffer + 5, &msgnum) == 0) {
+            if (msgnum <= auth_session.mail_count && !(auth_session.mails[msgnum - 1].marked_as_deleted)) {
+                FILE* mailf = fopen(auth_session.mails[msgnum - 1].filename, "r");
                 if (!mailf) {
-                    fprintf(out, "-ERR cannot open message\r\n");
-                    log_msg(log, log_error, "cannot open mail file %s", session.mails[msgnum - 1].filename);
+                    log_msg(&session->log, log_error, "cannot open mail file %s", auth_session.mails[msgnum - 1].filename);
+                    if (pop3_write_line(session, "-ERR cannot open message") != 0) {
+                        error = 1;
+                        break;
+                    }
                 } else {
-                    fprintf(out, "+OK\r\n");
-                    if (send_pop3_retr_response(mailf, out) != 0) {
+                    if (pop3_write_line(session, "+OK") != 0) {
+                        error = 1;
+                        break;
+                    }
+                    if (send_pop3_retr_response(session, mailf) != 0) {
                         error = 1;
                         fclose(mailf);
-                        log_msg(log, log_error, "cannot send mail file %s", session.mails[msgnum - 1].filename);
+                        log_msg(&session->log, log_error, "cannot send mail file %s", auth_session.mails[msgnum - 1].filename);
                         break;
                     }
                     fclose(mailf);
-                    fprintf(out, ".\r\n");
+                    if (pop3_write_line(session, ".") != 0) {
+                        error = 1;
+                        break;
+                    }
                 }
             } else {
-                fprintf(out, "-ERR\r\n");
+                if (pop3_write_line(session, "-ERR") != 0) {
+                    error = 1;
+                    break;
+                }
             }
-        } else if (strncasecmp(buf, "DELE ", 5) == 0 && get_message_number(buf + 5, &msgnum) == 0) {
-            if (msgnum <= session.mail_count && !(session.mails[msgnum - 1].marked_as_deleted)) {
-                session.mails[msgnum - 1].marked_as_deleted = 1;
-                fprintf(out, "+OK\r\n");
+        } else if (strncasecmp(session->buffer, "DELE ", 5) == 0 && get_message_number(session->buffer + 5, &msgnum) == 0) {
+            if (msgnum <= auth_session.mail_count && !(auth_session.mails[msgnum - 1].marked_as_deleted)) {
+                auth_session.mails[msgnum - 1].marked_as_deleted = 1;
+                if (pop3_write_line(session, "+OK") != 0) {
+                    error = 1;
+                    break;
+                }
             } else {
-                fprintf(out, "-ERR\r\n");
+                if (pop3_write_line(session, "-ERR") != 0) {
+                    error = 1;
+                    break;
+                }
             }
         } else {
-            fprintf(out, "-ERR command not understood\r\n");
+            if (pop3_write_line(session, "-ERR command not understood") != 0) {
+                error = 1;
+                break;
+            }
         }
-    }
-    if (ferror(out)) {
-        log_msg(log, log_error, "output error, session aborted");
-        error = 1;
     }
 
     /* UPDATE state */
     if (!error) {
         unsigned long long mails_deleted = 0;
-        for (unsigned long long i = 0; i < session.mail_count; i++) {
-            if (session.mails[i].marked_as_deleted) {
-                unlink(session.mails[i].filename);
+        for (unsigned long long i = 0; i < auth_session.mail_count; i++) {
+            if (auth_session.mails[i].marked_as_deleted) {
+                unlink(auth_session.mails[i].filename);
                 /* ignore errors here as there is nothing we can do */
                 mails_deleted++;
             }
         }
-        log_msg(log, log_info, "%llu mails deleted in update phase; session ends", mails_deleted);
+        log_msg(&session->log, log_info, "%llu mails deleted in update phase; session ends", mails_deleted);
     }
-    end_authorized_session(&session);
+    end_authorized_session(&auth_session);
 
-    return authorization_failure_occurred ? 2 : error;
+    return error;
 }
 
 /* Manage the maximum number of concurrent sessions and impose a delay to
@@ -689,6 +862,9 @@ int parse_command_line(int argc, char* argv[],
         int* print_version, int* print_help,
         int* inetd,
         const char** interface, int* port,
+        const char** tls_cert_file, const char** tls_key_file,
+        const char** tls_priorities,
+        int* tls_starttls,
         int* log_to_syslog, const char** log_file,
         user_t** users, size_t* user_count)
 {
@@ -700,7 +876,11 @@ int parse_command_line(int argc, char* argv[],
         mpopd_option_interface,
         mpopd_option_log,
         mpopd_option_auth,
-        mpopd_option_maildir
+        mpopd_option_maildir,
+        mpopd_option_tls_cert_file,
+        mpopd_option_tls_key_file,
+        mpopd_option_tls_priorities,
+        mpopd_option_tls_starttls
     };
 
     struct option options[] = {
@@ -712,6 +892,10 @@ int parse_command_line(int argc, char* argv[],
         { "log", required_argument, 0, mpopd_option_log },
         { "auth", required_argument, 0, mpopd_option_auth },
         { "maildir", required_argument, 0, mpopd_option_maildir },
+        { "tls-cert-file", required_argument, 0, mpopd_option_tls_cert_file },
+        { "tls-key-file", required_argument, 0, mpopd_option_tls_key_file },
+        { "tls-priorities", required_argument, 0, mpopd_option_tls_priorities },
+        { "tls-starttls", no_argument, 0, mpopd_option_tls_starttls },
         { 0, 0, 0, 0 }
     };
 
@@ -792,6 +976,18 @@ int parse_command_line(int argc, char* argv[],
                 (*users)[*user_count - 1].maildir = NULL;
             }
             break;
+        case mpopd_option_tls_cert_file:
+            *tls_cert_file = optarg;
+            break;
+        case mpopd_option_tls_key_file:
+            *tls_key_file = optarg;
+            break;
+        case mpopd_option_tls_priorities:
+            *tls_priorities = optarg;
+            break;
+        case mpopd_option_tls_starttls:
+            *tls_starttls = 1;
+            break;
         default:
             return 1;
             break;
@@ -816,6 +1012,10 @@ int main(int argc, char* argv[])
     int inetd = 0;
     const char* interface = DEFAULT_INTERFACE;
     int port = DEFAULT_PORT;
+    const char* tls_cert_file = NULL;
+    const char* tls_key_file = NULL;
+    const char* tls_priorities = NULL;
+    int tls_starttls = 0;
     int log_to_syslog = 0;
     const char* log_file = NULL;
     user_t* users = NULL;
@@ -825,13 +1025,17 @@ int main(int argc, char* argv[])
     /* Command line */
     if (parse_command_line(argc, argv,
                 &print_version, &print_help,
-                &inetd, &interface, &port,
+                &inetd,
+                &interface, &port,
+                &tls_cert_file, &tls_key_file,
+                &tls_priorities,
+                &tls_starttls,
                 &log_to_syslog, &log_file,
                 &users, &user_count) != 0) {
         ret = exit_not_running;
     } else if (print_version) {
         printf("mpopd version %s\n", VERSION);
-        printf("Copyright (C) 2021 Martin Lambers.\n"
+        printf("Copyright (C) 2026 Martin Lambers.\n"
                 "This is free software.  You may redistribute copies of it under the terms of\n"
                 "the GNU General Public License <http://www.gnu.org/licenses/gpl.html>.\n"
                 "There is NO WARRANTY, to the extent permitted by law.\n");
@@ -851,6 +1055,10 @@ int main(int argc, char* argv[])
         printf("                  passwordeval command or, if none is given, from\n");
         printf("                  the key ring or, if that fails, from a prompt.\n");
         printf("  --maildir=dir   use this maildir as mailbox\n");
+        printf("  --tls-cert=FILE TLS certificate in PEM format.\n");
+        printf("  --tls-key=FILE  TLS key in PEM format.\n");
+        printf("  --tls-priorities=STRING TLS priority string (optional).\n");
+        printf("  --tls-starttls  TLS in STARTTLS mode instead of immediate mode.\n");
         printf("Each pair of --auth and --maildir options defines one POP3 mailbox.\n");
         printf("At least one such pair must be given.\n");
         return exit_ok;
@@ -864,6 +1072,17 @@ int main(int argc, char* argv[])
                 ret = exit_not_running;
             }
         }
+    }
+    if (tls_cert_file || tls_key_file || tls_priorities || tls_starttls) {
+#if HAVE_TLS
+        if (!tls_cert_file || !tls_key_file) {
+            fprintf(stderr, "TLS requires both --tls-cert-file and --tls-key-file.\n");
+            ret = exit_not_running;
+        }
+#else
+        fprintf(stderr, "This version of msmtpd was built without TLS support.\n");
+        ret = exit_not_running;
+#endif
     }
     if (ret != exit_ok) {
         for (size_t i = 0; i < user_count; i++) {
@@ -888,13 +1107,16 @@ int main(int argc, char* argv[])
 
     /* Do it */
     if (inetd) {
-        /* We are no daemon, so we can just signal error with exit status 1 and success with 0 */
-        log_t log;
-        log_open(log_to_syslog, log_file, &log);
+        /* Initialize session */
+        pop3_session_t session;
+        pop3_session_init(&session, log_to_syslog, log_file, fileno(stdin), fileno(stdout));
         int impose_auth_delay = 1; /* since we cannot keep track of auth failures in inetd mode */
-        ret = mpopd_session(&log, stdin, stdout, users, user_count, impose_auth_delay);
+        ret = mpopd_session(&session,
+                tls_cert_file, tls_key_file, tls_priorities, tls_starttls,
+                users, user_count, impose_auth_delay);
+        pop3_session_close(&session);
+        /* We are no daemon, so we can just signal error with exit status 1 and success with 0 */
         ret = (ret == 0 ? 0 : 1);
-        log_close(&log);
     } else {
         int ipv6;
         struct sockaddr_in6 sa6;
@@ -973,14 +1195,10 @@ int main(int argc, char* argv[])
                 break;
             }
             char client_ip_str[INET6_ADDRSTRLEN];
-            int client_port;
-            if (ipv6) {
+            if (ipv6)
                 inet_ntop(AF_INET6, &sa6.sin6_addr, client_ip_str, sizeof(client_ip_str));
-                client_port = ntohs(sa6.sin6_port);
-            } else {
+            else
                 inet_ntop(AF_INET, &sa4.sin_addr, client_ip_str, sizeof(client_ip_str));
-                client_port = ntohs(sa4.sin_port);
-            }
             atomic_fetch_add_explicit(&active_sessions_count, 1, memory_order_relaxed);
             pid_t pid = fork();
             if (pid == 0) {
@@ -996,17 +1214,16 @@ int main(int argc, char* argv[])
                         impose_auth_delay = 1;
                 }
                 signal(SIGTERM, SIG_IGN); /* A running session should not be terminated */
-                log_t log;
-                log_open(log_to_syslog, log_file, &log);
-                log_msg(&log, log_info, "connection from %s port %d, active sessions %d (max %d), auth_delay=%s",
-                        client_ip_str, client_port,
-                        atomic_load_explicit(&active_sessions_count, memory_order_relaxed),
+                pop3_session_t session;
+                pop3_session_init(&session, log_to_syslog, log_file, conn_fd, conn_fd);
+                log_msg(&session.log, log_info, "connection from %s, active sessions %d (max %d), auth_delay=%s",
+                        client_ip_str, atomic_load_explicit(&active_sessions_count, memory_order_relaxed),
                         MAX_ACTIVE_SESSIONS, impose_auth_delay ? "yes" : "no");
-                FILE* conn = fdopen(conn_fd, "rb+");
-                int ret = mpopd_session(&log, conn, conn, users, user_count, impose_auth_delay);
-                fclose(conn);
-                log_msg(&log, log_info, "connection closed");
-                log_close(&log);
+                int ret = mpopd_session(&session,
+                        tls_cert_file, tls_key_file, tls_priorities, tls_starttls,
+                        users, user_count, impose_auth_delay);
+                log_msg(&session.log, log_info, "closing connection");
+                pop3_session_close(&session);
                 exit(ret);
             } else {
                 /* Parent process */

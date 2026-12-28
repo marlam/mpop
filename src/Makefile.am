@@ -38,6 +38,24 @@ DEFS += -DLOCALEDIR=\"$(localedir)\"
 
 if BUILD_MPOPD
 bin_PROGRAMS += mpopd
-mpopd_SOURCES = mpopd.c base64.c base64.h eval.c eval.h password.c password.h tools.c tools.h xalloc.c xalloc.h netrc.c netrc.h
-mpopd_LDADD = $(libsecret_LIBS) $(LIBINTL)
+mpopd_SOURCES = \
+	mpopd.c \
+	base64.c base64.h \
+	eval.c eval.h \
+	net.c net.h \
+	netrc.c netrc.h \
+	password.c password.h \
+	readbuf.c readbuf.h \
+	tools.c tools.h \
+	xalloc.c xalloc.h
+mpopd_LDADD = $(tls_LIBS) $(libidn2_LIBS) $(libsecret_LIBS) $(LIBINTL)
+if HAVE_TLS
+mpopd_SOURCES += mtls.c mtls.h
+endif
+if HAVE_GNUTLS
+mpopd_SOURCES += mtls-gnutls.c
+endif
+if HAVE_LIBTLS
+mpopd_SOURCES += mtls-libtls.c
+endif
 endif
