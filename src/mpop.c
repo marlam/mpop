@@ -1698,9 +1698,6 @@ int main(int argc, char *argv[])
 #endif
     int c;
     int net_lib_initialized = 0;
-#ifdef HAVE_TLS
-    int tls_lib_initialized = 0;
-#endif /* HAVE_TLS */
     /* option handling */
     struct option options[] =
     {
@@ -2876,19 +2873,7 @@ int main(int argc, char *argv[])
         }
         if (account->tls)
         {
-#ifdef HAVE_TLS
-            if (!tls_lib_initialized)
-            {
-                if (mtls_lib_init(&errstr) != TLS_EOK)
-                {
-                    print_error(_("cannot initialize TLS library: %s"),
-                            sanitize_string(errstr));
-                    error_code = EX_SOFTWARE;
-                    goto exit;
-                }
-                tls_lib_initialized = 1;
-            }
-#else /* not HAVE_TLS */
+#ifndef HAVE_TLS
             print_error(_("support for TLS is not compiled in"));
             error_code = EX_UNAVAILABLE;
             goto exit;
@@ -3009,12 +2994,6 @@ exit:
     free(errstr);
     free(errmsg);
     free(homedir);
-#ifdef HAVE_TLS
-    if (tls_lib_initialized)
-    {
-        mtls_lib_deinit();
-    }
-#endif /* HAVE_TLS */
     if (net_lib_initialized)
     {
         net_lib_deinit();
