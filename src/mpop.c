@@ -2359,8 +2359,6 @@ int main(int argc, char *argv[])
         printf(_("TLS/SSL library: %s\n"),
 #ifdef HAVE_LIBGNUTLS
                 "GnuTLS"
-#elif defined (HAVE_LIBSSL)
-                "OpenSSL"
 #elif defined (HAVE_LIBTLS)
                 "libtls"
 #else
