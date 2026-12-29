@@ -1048,6 +1048,12 @@ int parse_command_line(int argc, char* argv[],
                         return 1;
                     }
                 }
+                if (strlen(tmp_user) < 1 || strlen(tmp_password) < 1) {
+                    fprintf(stderr, "%s: empty user and/or password\n", argv[0]);
+                    free(tmp_user);
+                    free(tmp_password);
+                    return 1;
+                }
                 (*user_count)++;
                 *users = xrealloc(*users, *user_count * sizeof(user_t));
                 (*users)[*user_count - 1].user = tmp_user;
@@ -1060,6 +1066,17 @@ int parse_command_line(int argc, char* argv[],
                 fprintf(stderr, "%s: option '--%s' requires preceding option '--auth'\n",
                         argv[0], options[option_index].name);
                 return 1;
+            }
+            if ((*users)[*user_count - 1].maildir) {
+                fprintf(stderr, "%s: cannot have more than one --maildir option for the same user\n", argv[0]);
+                return 1;
+            }
+            {
+                struct stat statbuf;
+                if (stat(optarg, &statbuf) != 0 || ((statbuf.st_mode & S_IFMT) != S_IFDIR)) {
+                    fprintf(stderr, "%s: %s is not a valid maildir\n", argv[0], optarg);
+                    return 1;
+                }
             }
             (*users)[*user_count - 1].maildir = xstrdup(optarg);
             break;
