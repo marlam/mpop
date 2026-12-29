@@ -272,6 +272,16 @@ void release_lock(FILE* lockf)
 
 /* Initialize POP3 session by locking the mailbox and reading its current state */
 
+void end_authorized_session(auth_session_t* auth_session)
+{
+    release_lock(auth_session->lockf);
+    for (unsigned long long i = 0; i < auth_session->mail_count; i++) {
+        free(auth_session->mails[i].filename);
+        free(auth_session->mails[i].uid);
+    }
+    free(auth_session->mails);
+}
+
 int initialize_authorized_session(auth_session_t* auth_session, const char* maildir)
 {
     auth_session->lockf = NULL;
@@ -334,15 +344,16 @@ int initialize_authorized_session(auth_session_t* auth_session, const char* mail
             mail.size = statbuf.st_size;
             mail.mtime.tv_sec = statbuf.st_mtim.tv_sec;
             mail.mtime.tv_nsec = statbuf.st_mtim.tv_nsec;
-            auth_session->mail_count += 1;
             /* TODO: having one realloc() per mail is inefficient; write a smarter function
              * to increase the array size in larger steps */
-            mail_t* new_mail_array = realloc(auth_session->mails, auth_session->mail_count * sizeof(mail_t));
+            mail_t* new_mail_array = realloc(auth_session->mails, (auth_session->mail_count + 1) * sizeof(mail_t));
             if (!new_mail_array) {
                 /* ignore additional mails because we have ENOMEM */
+                free(mail.uid);
                 free(mailfilename);
                 break;
             }
+            auth_session->mail_count += 1;
             auth_session->mails = new_mail_array;
             auth_session->mails[auth_session->mail_count - 1] = mail;
         } else {
@@ -352,8 +363,7 @@ int initialize_authorized_session(auth_session_t* auth_session, const char* mail
     }
     free(maildirnew);
     if (errno != 0) {
-        release_lock(auth_session->lockf);
-        free(auth_session->mails);
+        end_authorized_session(auth_session);
         return 1;
     }
 
@@ -362,12 +372,6 @@ int initialize_authorized_session(auth_session_t* auth_session, const char* mail
     qsort(auth_session->mails, auth_session->mail_count, sizeof(mail_t), mail_compare_mtime);
 
     return 0;
-}
-
-void end_authorized_session(auth_session_t* auth_session)
-{
-    release_lock(auth_session->lockf);
-    free(auth_session->mails);
 }
 
 /* Read and write POP3 commands */
