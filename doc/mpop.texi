@@ -1309,9 +1309,9 @@ just like @ref{passwordeval} in msmtp) or, if none is given,
 from the key ring or, if that fails, from a prompt.
 @item --maildir=@var{dir}
 Use this maildir as the mailbox.
-@item --tls-cert=@var{FILE}
+@item --tls-cert-file=@var{FILE}
 TLS certificate in PEM format. Enables TLS.
-@item --tls-key=@var{FILE}
+@item --tls-key-file=@var{FILE}
 TLS key in PEM format. Required for TLS.
 @item --tls-priorities=@var{STRING}
 TLS priority string (optional). @xref{tls_priorities}.
@@ -1383,6 +1383,6 @@ The mail client software must then be configured accordingly.
 
 Optionally add TLS support. For example, when using @url{https://github.com/filosottile/mkcert,mkcert}
 to create your own CA and a certificate for localhost, use the following options for mpopd:
-@samp{--tls-cert=%h/.local/share/mkcert/localhost+2.pem --tls-key=%h/.local/share/mkcert/localhost+2-key.pem --tls-starttls}
+@samp{--tls-cert-file=%h/.local/share/mkcert/localhost+2.pem --tls-key-file=%h/.local/share/mkcert/localhost+2-key.pem --tls-starttls}
 
 @bye
