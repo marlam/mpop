@@ -69,6 +69,7 @@ extern int optind;
 static const char* DEFAULT_INTERFACE = "127.0.0.1";
 static const int DEFAULT_PORT = 1100;
 static const int MAX_ACTIVE_SESSIONS = 16;
+static const int SOCKET_TIMEOUT_SECONDS = 60;
 static const int AUTH_DELAY_SECONDS = 1;
 static const int AUTH_DELAY_EXPIRATION_SECONDS = 60;
 #define POP3_BUFSIZE 1024
@@ -1294,10 +1295,14 @@ int main(int argc, char* argv[])
             socklen_t client_len = ipv6 ? sizeof(sa6) : sizeof(sa4);
             int conn_fd = accept(listen_fd, ipv6 ? (struct sockaddr*)&sa6 : (struct sockaddr*)&sa4, &client_len);
             if (conn_fd < 0) {
-                fprintf(stderr, "%s: cannot accept connection: %s\n", argv[0], strerror(errno));
-                ret = exit_not_running;
-                break;
+                if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {
+                    /* resource exhaustion: wait a little before trying again */
+                    sleep(1);
+                }
+                /* simply try again, until SIGTERM ends this process */
+                continue;
             }
+            net_set_io_timeout(conn_fd, SOCKET_TIMEOUT_SECONDS);
             char client_ip_str[INET6_ADDRSTRLEN];
             if (ipv6)
                 inet_ntop(AF_INET6, &sa6.sin6_addr, client_ip_str, sizeof(client_ip_str));
