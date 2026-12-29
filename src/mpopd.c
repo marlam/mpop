@@ -300,6 +300,10 @@ int initialize_authorized_session(auth_session_t* auth_session, const char* mail
     strcpy(maildirnew, maildir);
     strcat(maildirnew, "/new");
     DIR* dir = opendir(maildirnew);
+    if (!dir) {
+        release_lock(auth_session->lockf);
+        return 1;
+    }
     errno = 0;
     struct dirent* dirent;
     while ((dirent = readdir(dir)) != NULL) {
@@ -343,6 +347,7 @@ int initialize_authorized_session(auth_session_t* auth_session, const char* mail
             auth_session->mails[auth_session->mail_count - 1] = mail;
         } else {
             free(mailfilename);
+            errno = 0; /* ignore it if we cannot stat() this file */
         }
     }
     free(maildirnew);
