@@ -8,7 +8,6 @@ src/mpop.c
 src/mtls.c
 src/mtls-gnutls.c
 src/mtls-libtls.c
-src/mtls-openssl.c
 src/net.c
 src/password.c
 src/pop3.c
