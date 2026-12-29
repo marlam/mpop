@@ -114,7 +114,10 @@ ExecStart=%h/.local/bin/mpopd --inetd --log=syslog \\
 .br
 
 .br
-The mail client software must then be configured accordingly. Optionally
-add TLS with \fI--tls-starttls\fP.
+The mail client software must then be configured accordingly.
+.br
+Optionally add TLS support. For example, when using mkcert
+to create your own CA and a certificate for localhost, use the following options for mpopd:
+\fI--tls-cert=%h/.local/share/mkcert/localhost+2.pem --tls-key=%h/.local/share/mkcert/localhost+2-key.pem --tls-starttls\fP
 .SH SEE ALSO
 .BR mpop(1)

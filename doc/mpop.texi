@@ -1379,7 +1379,10 @@ ExecStart=%h/.local/bin/mpopd --inetd --log=syslog \
 	--maildir=%h/.maildir
 @end example
 
-The mail client software must then be configured accordingly. Optionally
-add TLS with @samp{--tls-starttls}.
+The mail client software must then be configured accordingly.
+
+Optionally add TLS support. For example, when using @url{https://github.com/filosottile/mkcert,mkcert}
+to create your own CA and a certificate for localhost, use the following options for mpopd:
+@samp{--tls-cert=%h/.local/share/mkcert/localhost+2.pem --tls-key=%h/.local/share/mkcert/localhost+2-key.pem --tls-starttls}
 
 @bye
