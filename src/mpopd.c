@@ -688,8 +688,10 @@ int mpopd_session(pop3_session_t* session,
                         authorized = 1;
                         log_msg(&session->log, log_info, "user %s authorized and mailbox locked",
                                 users[user_index].user);
-                        if (pop3_write_line(session, "+OK") != 0)
+                        if (pop3_write_line(session, "+OK") != 0) {
+                            end_authorized_session(&auth_session);
                             return 1;
+                        }
                     } else {
                         log_msg(&session->log, log_info, "authorization for user %s failed: cannot lock mailbox",
                                 users[user_index].user);
