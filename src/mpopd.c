@@ -311,6 +311,7 @@ int initialize_authorized_session(auth_session_t* auth_session, const char* mail
     strcat(maildirnew, "/new");
     DIR* dir = opendir(maildirnew);
     if (!dir) {
+        free(maildirnew);
         release_lock(auth_session->lockf);
         return 1;
     }
@@ -351,6 +352,7 @@ int initialize_authorized_session(auth_session_t* auth_session, const char* mail
                 /* ignore additional mails because we have ENOMEM */
                 free(mail.uid);
                 free(mailfilename);
+                errno = 0;
                 break;
             }
             auth_session->mail_count += 1;
@@ -364,8 +366,10 @@ int initialize_authorized_session(auth_session_t* auth_session, const char* mail
     free(maildirnew);
     if (errno != 0) {
         end_authorized_session(auth_session);
+        closedir(dir);
         return 1;
     }
+    closedir(dir);
 
     /* Sort mails according to their time of last modification (mtime)
      * so that they are presented to the client in the order one would expect. */
