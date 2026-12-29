@@ -1128,7 +1128,7 @@ int main(int argc, char* argv[])
         printf("Options:\n");
         printf("  --version       print version\n");
         printf("  --help          print help\n");
-        printf("  --inetd         start single SMTP session on stdin/stdout\n");
+        printf("  --inetd         start single POP3 session on stdin/stdout\n");
         printf("  --interface=ip  listen on ip instead of %s\n", DEFAULT_INTERFACE);
         printf("  --port=number   listen on port number instead of %d\n", DEFAULT_PORT);
         printf("  --log=none|syslog|FILE  do not log anything (default)\n");
@@ -1163,7 +1163,7 @@ int main(int argc, char* argv[])
             ret = exit_not_running;
         }
 #else
-        fprintf(stderr, "This version of msmtpd was built without TLS support.\n");
+        fprintf(stderr, "This version of mpopd was built without TLS support.\n");
         ret = exit_not_running;
 #endif
     }
