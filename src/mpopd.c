@@ -715,6 +715,7 @@ int mpopd_session(pop3_session_t* session,
     }
 
     /* TRANSACTION state */
+    advertise_stls = 0; /* STLS is only valid in AUTHORIZATION state */
     log_msg(&session->log, log_info, "starting transaction phase with %llu mails in mailbox", auth_session.mail_count);
     int error = 0;
     unsigned long long msgnum; /* message numbers start at 1! */
