@@ -608,10 +608,12 @@ int mpopd_session(pop3_session_t* session,
         const user_t* users, size_t user_count,
         int impose_auth_delay)
 {
+    int tls_active;
     char buf2[POP3_BUFSIZE];
     int authorized = 0;
     auth_session_t auth_session;
 
+    tls_active = 0;
 #if HAVE_TLS
     if (tls_cert_file) {
         char* errstr = NULL;
@@ -628,6 +630,7 @@ int mpopd_session(pop3_session_t* session,
                 free(errstr);
                 return 1;
             }
+            tls_active = 1;
             log_msg(&session->log, log_info, "TLS established: %s", session->tls_description);
         }
     }
@@ -677,6 +680,7 @@ int mpopd_session(pop3_session_t* session,
                 free(errstr);
                 return 1;
             }
+            tls_active = 1;
             log_msg(&session->log, log_info, "TLS established: %s", session->tls_description);
             continue;
 #else
@@ -686,6 +690,11 @@ int mpopd_session(pop3_session_t* session,
             return 1;
 #endif
         } else if (strncasecmp(session->buffer, "USER ", 5) == 0) {
+            if (tls_cert_file && !tls_active) {
+                log_msg(&session->log, log_info, "client tried to authenticate without TLS, session aborted");
+                pop3_write_line(session, "-ERR Must issue STLS first");
+                return 1;
+            }
             strcpy(buf2, session->buffer + 5);
             log_msg(&session->log, log_info, "client started authorization");
             if (pop3_write_line(session, "+OK") != 0)
