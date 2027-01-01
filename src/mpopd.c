@@ -3,7 +3,7 @@
  *
  * This file is part of mpop, a POP3 client.
  *
- * Copyright (C) 2021, 2022, 2023, 2024, 2025, 2026
+ * Copyright (C) 2021, 2022, 2023, 2024, 2025, 2026, 2027
  * Martin Lambers <marlam@marlam.de>
  *
  *   This program is free software; you can redistribute it and/or modify
@@ -550,17 +550,20 @@ int send_pop3_retr_response(pop3_session_t* session, FILE* in)
         /* TODO: if in_header is 0, we can start counting mail body lines
          * to implement the TOP command later. */
         send_buf = buffer;
+        size_t send_len = len;
         if (line_starts && buffer[0] == '.') {
             /* Quote the leading dot with another dot */
             send_buf = bigbuffer;
+            send_len++;
         }
         if (!line_continues) {
             /* Append CRLF */
-            buffer[len++] = '\r';
-            buffer[len++] = '\n';
-            buffer[len] = '\0';
+            buffer[len] = '\r';
+            buffer[len + 1] = '\n';
+            buffer[len + 2] = '\0';
+            send_len += 2;
         }
-        if (pop3_write(session, send_buf, len) != 0) {
+        if (pop3_write(session, send_buf, send_len) != 0) {
             return 1;
         }
     }
