@@ -1,6 +1,6 @@
 Version 1.4.24:
 - Added information about mail deletion to the mpop output.
-- mpopd: Added TLS support.
+- mpopd: Added TLS support and a --max-sessions option.
 - Removed support for OpenSSL. Use GnuTLS or libtls/LibreTLS instead.
 
 Version 1.4.23:

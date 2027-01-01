@@ -68,7 +68,7 @@ extern int optind;
 /* Built-in defaults */
 static const char* DEFAULT_INTERFACE = "127.0.0.1";
 static const int DEFAULT_PORT = 1100;
-static const int MAX_ACTIVE_SESSIONS = 16;
+static const int DEFAULT_MAX_SESSIONS = 16;
 static const int SOCKET_TIMEOUT_SECONDS = 60;
 static const int AUTH_DELAY_SECONDS = 1;
 static const int AUTH_DELAY_EXPIRATION_SECONDS = 60;
@@ -957,11 +957,26 @@ void sigchld_action(int signum, siginfo_t* si, void* ucontext)
 }
 
 /* Parse the command line */
+
+int get_longlong(const char* s, long long min, long long max, long long* value)
+{
+    long long x;
+    char* p;
+    errno = 0;
+    x = strtoll(s, &p, 10);
+    if (p == optarg || errno == ERANGE || x < min || x > max || *p != '\0') {
+        return 1;
+    }
+    *value = x;
+    return 0;
+}
+
 int parse_command_line(int argc, char* argv[],
         int* print_version, int* print_help,
         int* inetd,
         const char** interface, int* port,
         int* log_to_syslog, const char** log_file,
+        int* max_sessions,
         user_t** users, size_t* user_count,
         const char** tls_cert_file, const char** tls_key_file,
         const char** tls_priorities,
@@ -974,6 +989,7 @@ int parse_command_line(int argc, char* argv[],
         mpopd_option_interface,
         mpopd_option_port,
         mpopd_option_log,
+        mpopd_option_max_sessions,
         mpopd_option_auth,
         mpopd_option_maildir,
         mpopd_option_tls_cert_file,
@@ -989,6 +1005,7 @@ int parse_command_line(int argc, char* argv[],
         { "interface", required_argument, 0, mpopd_option_interface },
         { "port", required_argument, 0, mpopd_option_port },
         { "log", required_argument, 0, mpopd_option_log },
+        { "max-sessions", required_argument, 0, mpopd_option_max_sessions },
         { "auth", required_argument, 0, mpopd_option_auth },
         { "maildir", required_argument, 0, mpopd_option_maildir },
         { "tls-cert-file", required_argument, 0, mpopd_option_tls_cert_file },
@@ -998,6 +1015,7 @@ int parse_command_line(int argc, char* argv[],
         { 0, 0, 0, 0 }
     };
 
+    long long tmpval;
     for (;;) {
         int option_index = -1;
         int c = getopt_long(argc, argv, "", options, &option_index);
@@ -1022,7 +1040,12 @@ int parse_command_line(int argc, char* argv[],
             *interface = optarg;
             break;
         case mpopd_option_port:
-            *port = atoi(optarg);
+            if (get_longlong(optarg, 1, 65535, &tmpval) != 0) {
+                fprintf(stderr, "%s: invalid argument to option '--%s'\n", argv[0],
+                        options[option_index].name);
+                return 1;
+            }
+            *port = tmpval;
             break;
         case mpopd_option_log:
             if (strcmp(optarg, "none") == 0) {
@@ -1035,6 +1058,14 @@ int parse_command_line(int argc, char* argv[],
                 *log_to_syslog = 0;
                 *log_file = optarg;
             }
+            break;
+        case mpopd_option_max_sessions:
+            if (get_longlong(optarg, 1, 1024, &tmpval) != 0) {
+                fprintf(stderr, "%s: invalid argument to option '--%s'\n", argv[0],
+                        options[option_index].name);
+                return 1;
+            }
+            *max_sessions = tmpval;
             break;
         case mpopd_option_auth:
             {
@@ -1130,6 +1161,7 @@ int main(int argc, char* argv[])
     int port = DEFAULT_PORT;
     int log_to_syslog = 0;
     const char* log_file = NULL;
+    int max_sessions = DEFAULT_MAX_SESSIONS;
     user_t* users = NULL;
     size_t user_count = 0;
     const char* tls_cert_file = NULL;
@@ -1144,6 +1176,7 @@ int main(int argc, char* argv[])
                 &inetd,
                 &interface, &port,
                 &log_to_syslog, &log_file,
+                &max_sessions,
                 &users, &user_count,
                 &tls_cert_file, &tls_key_file,
                 &tls_priorities,
@@ -1166,6 +1199,7 @@ int main(int argc, char* argv[])
         printf("  --port=number   listen on port number instead of %d\n", DEFAULT_PORT);
         printf("  --log=none|syslog|FILE  do not log anything (default)\n");
         printf("                  or log to syslog or log to the given file\n");
+        printf("  --max-sessions=N        allow at most N active sessions instead of %d\n", DEFAULT_MAX_SESSIONS);
         printf("  --auth=user[,passwordeval] require authentication with this user name;\n");
         printf("                  the password will be retrieved from the given\n");
         printf("                  passwordeval command or, if none is given, from\n");
@@ -1278,7 +1312,7 @@ int main(int argc, char* argv[])
             ret = exit_not_running;
             goto exit;
         }
-        if (listen(listen_fd, MAX_ACTIVE_SESSIONS + 8) < 0) {
+        if (listen(listen_fd, max_sessions + 8) < 0) {
             fprintf(stderr, "%s: cannot listen on socket: %s\n", argv[0], strerror(errno));
             ret = exit_not_running;
             goto exit;
@@ -1300,7 +1334,7 @@ int main(int argc, char* argv[])
 
         /* Accept connection */
         for (;;) {
-            while (atomic_load_explicit(&active_sessions_count, memory_order_relaxed) >= MAX_ACTIVE_SESSIONS) {
+            while (atomic_load_explicit(&active_sessions_count, memory_order_relaxed) >= max_sessions) {
                 sleep(1);
             }
             socklen_t client_len = ipv6 ? sizeof(sa6) : sizeof(sa4);
@@ -1338,7 +1372,7 @@ int main(int argc, char* argv[])
                 pop3_session_init(&session, log_to_syslog, log_file, conn_fd, conn_fd);
                 log_msg(&session.log, log_info, "connection from %s, active sessions %d (max %d), auth_delay=%s",
                         client_ip_str, atomic_load_explicit(&active_sessions_count, memory_order_relaxed),
-                        MAX_ACTIVE_SESSIONS, impose_auth_delay ? "yes" : "no");
+                        max_sessions, impose_auth_delay ? "yes" : "no");
                 int ret = mpopd_session(&session,
                         tls_cert_file, tls_key_file, tls_priorities, tls_starttls,
                         users, user_count, impose_auth_delay);
