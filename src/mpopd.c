@@ -275,6 +275,56 @@ void release_lock(FILE* lockf)
 
 /* Initialize POP3 session by locking the mailbox and reading its current state */
 
+int move_from_new_to_cur(const char* maildir, size_t maildir_len)
+{
+    char* maildirnew = malloc(maildir_len + 4 + 1);
+    if (!maildirnew)
+        return 0;
+    strcpy(maildirnew, maildir);
+    strcat(maildirnew, "/new");
+    DIR* dir = opendir(maildirnew);
+    if (!dir) {
+        free(maildirnew);
+        return 0;
+    }
+    free(maildirnew);
+
+    int rename_failure_count = 0;
+    errno = 0;
+    struct dirent* dirent;
+    while ((dirent = readdir(dir)) != NULL) {
+        if (dirent->d_name[0] == '.') /* don't touch this */
+            continue;
+
+        size_t mail_new_len = maildir_len + 5 + strlen(dirent->d_name);
+        size_t mail_cur_len = mail_new_len + 3;
+        char* mail_new = malloc(mail_new_len + 1);
+        char* mail_cur = malloc(mail_cur_len + 1);
+        if (!mail_new || !mail_cur) {
+            free(mail_new);
+            free(mail_cur);
+            closedir(dir);
+            return 0;
+        }
+        strcpy(mail_new, maildir);
+        strcat(mail_new, "/new/");
+        strcat(mail_new, dirent->d_name);
+        strcpy(mail_cur, maildir);
+        strcat(mail_cur, "/cur/");
+        strcat(mail_cur, dirent->d_name);
+        strcat(mail_cur, ":2,");
+        if (rename(mail_new, mail_cur) != 0) {
+            rename_failure_count++;
+        }
+        free(mail_new);
+        free(mail_cur);
+        errno = 0;
+    }
+    int ret = (errno == 0 ? rename_failure_count : -1);
+    closedir(dir);
+    return ret;
+}
+
 void end_authorized_session(auth_session_t* auth_session)
 {
     release_lock(auth_session->lockf);
@@ -292,8 +342,9 @@ int initialize_authorized_session(auth_session_t* auth_session, const char* mail
     auth_session->mails = NULL;
 
     /* Get exclusive adisory lock */
+    size_t maildir_len = strlen(maildir);
     const char* lockfilebasename = "mpopd.lock";
-    char* lockfilename = malloc(strlen(maildir) + 1 + strlen(lockfilebasename) + 1);
+    char* lockfilename = malloc(maildir_len + 1 + strlen(lockfilebasename) + 1);
     if (!lockfilename)
         return 1;
     strcpy(lockfilename, maildir);
@@ -304,69 +355,93 @@ int initialize_authorized_session(auth_session_t* auth_session, const char* mail
     if (!auth_session->lockf)
         return 1;
 
+    /* Move all mails from new to cur. Ignore errors. */
+    move_from_new_to_cur(maildir, maildir_len);
+
     /* Read the maildir contents */
-    char* maildirnew = malloc(strlen(maildir) + 4 + 1);
-    if (!maildirnew) {
+    char* maildircur = malloc(maildir_len + 4 + 1);
+    if (!maildircur) {
         release_lock(auth_session->lockf);
         return 1;
     }
-    strcpy(maildirnew, maildir);
-    strcat(maildirnew, "/new");
-    DIR* dir = opendir(maildirnew);
+    strcpy(maildircur, maildir);
+    strcat(maildircur, "/cur");
+    DIR* dir = opendir(maildircur);
     if (!dir) {
-        free(maildirnew);
+        free(maildircur);
         release_lock(auth_session->lockf);
         return 1;
     }
-    errno = 0;
-    struct dirent* dirent;
-    while ((dirent = readdir(dir)) != NULL) {
-        char* mailfilename = malloc(strlen(maildirnew) + 1 + strlen(dirent->d_name) + 1);
-        if (!mailfilename) {
-            /* ignore additional mails because we have ENOMEM */
+    for (;;) {
+        errno = 0;
+
+        if (auth_session->mail_count == SIZE_MAX / sizeof(mail_t)) {
+            /* ignore additional mails to prevent overflow */
             break;
         }
-        strcpy(mailfilename, maildirnew);
+
+        struct dirent* dirent;
+        dirent = readdir(dir);
+        if (!dirent)
+            break;
+        if (dirent->d_name[0] == '.') /* don't touch this */
+            continue;
+
+        char* colon_in_d_name = strchr(dirent->d_name, ':');
+        if (colon_in_d_name && strchr(colon_in_d_name + 1, 'T')) {
+            /* this mail is marked as deleted, ignore it */
+            continue;
+        }
+        char* mailfilename = malloc(maildir_len + 4 + 1 + strlen(dirent->d_name) + 1);
+        if (!mailfilename) {
+            /* ignore ENOMEM, treat as end-of-directory */
+            errno = 0;
+            break;
+        }
+        strcpy(mailfilename, maildircur);
         strcat(mailfilename, "/");
         strcat(mailfilename, dirent->d_name);
         struct stat statbuf;
-        if (stat(mailfilename, &statbuf) == 0
-                && ((statbuf.st_mode & S_IFMT) == S_IFREG)) {
-            if (auth_session->mail_count == SIZE_MAX / sizeof(mail_t)) {
-                /* ignore additional mails in this auth_session to prevent overflow */
-                free(mailfilename);
-                break;
-            }
-            mail_t mail = { .filename = NULL, .uid = NULL, .size = 0, .marked_as_deleted = 0 };
-            mail.filename = mailfilename;
-            mail.uid = strdup(dirent->d_name);
-            if (!mail.uid) {
-                /* ignore additional mails because we have ENOMEM */
-                free(mailfilename);
-                break;
-            }
-            mail.size = statbuf.st_size;
-            mail.mtime.tv_sec = statbuf.st_mtim.tv_sec;
-            mail.mtime.tv_nsec = statbuf.st_mtim.tv_nsec;
-            /* TODO: having one realloc() per mail is inefficient; write a smarter function
-             * to increase the array size in larger steps */
-            mail_t* new_mail_array = realloc(auth_session->mails, (auth_session->mail_count + 1) * sizeof(mail_t));
-            if (!new_mail_array) {
-                /* ignore additional mails because we have ENOMEM */
-                free(mail.uid);
-                free(mailfilename);
-                errno = 0;
-                break;
-            }
-            auth_session->mail_count += 1;
-            auth_session->mails = new_mail_array;
-            auth_session->mails[auth_session->mail_count - 1] = mail;
-        } else {
+        if (stat(mailfilename, &statbuf) != 0 || ((statbuf.st_mode & S_IFMT) != S_IFREG)) {
+            /* ignore this un-statable or non-regular file */
             free(mailfilename);
-            errno = 0; /* ignore it if we cannot stat() this file */
+            continue;
         }
+        char* uid;
+        if (colon_in_d_name) {
+            uid = strndup(dirent->d_name, colon_in_d_name - dirent->d_name);
+        } else {
+            uid = strdup(dirent->d_name);
+        }
+        if (!uid) {
+            /* ignore ENOMEM, treat as end-of-directory */
+            free(mailfilename);
+            errno = 0;
+            break;
+        }
+        /* TODO: having one realloc() per mail is inefficient; write a smarter function
+         * to increase the array size in larger steps */
+        mail_t* new_mail_array = realloc(auth_session->mails, (auth_session->mail_count + 1) * sizeof(mail_t));
+        if (!new_mail_array) {
+            /* ignore ENOMEM, treat as end-of-directory */
+            free(mailfilename);
+            free(uid);
+            errno = 0;
+            break;
+        }
+
+        mail_t mail = {
+            .filename = mailfilename,
+            .uid = uid,
+            .size = statbuf.st_size,
+            .mtime = { .tv_sec = statbuf.st_mtim.tv_sec, .tv_nsec = statbuf.st_mtim.tv_nsec },
+            .marked_as_deleted = 0
+        };
+        auth_session->mail_count += 1;
+        auth_session->mails = new_mail_array;
+        auth_session->mails[auth_session->mail_count - 1] = mail;
     }
-    free(maildirnew);
+    free(maildircur);
     if (errno != 0) {
         end_authorized_session(auth_session);
         closedir(dir);
